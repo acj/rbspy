@@ -64,6 +64,9 @@ pub struct StackScannerCache {
     // method id). Method ids are never reused within a process, so entries stay valid even if
     // the method entry object is garbage collected.
     cfunc_names: HashMap<(usize, usize, usize), String>,
+    // Resolved class paths, keyed by (method entry address, method definition address). Used on
+    // ruby 3.3+, where every method frame's name is prefixed with the owning class's path.
+    classpaths: HashMap<(usize, usize), (String, bool)>,
 }
 
 impl StackScannerCache {
@@ -90,6 +93,17 @@ impl StackScannerCache {
     pub fn store_cfunc_name(&mut self, key: (usize, usize, usize), name: &str) {
         if self.cfunc_names.len() < Self::MAX_CFUNC_NAMES {
             self.cfunc_names.insert(key, name.to_string());
+        }
+    }
+
+    pub fn classpath(&self, key: &(usize, usize)) -> Option<(String, bool)> {
+        self.classpaths.get(key).cloned()
+    }
+
+    pub fn store_classpath(&mut self, key: (usize, usize), classpath: &str, singleton: bool) {
+        if self.classpaths.len() < Self::MAX_CFUNC_NAMES {
+            self.classpaths
+                .insert(key, (classpath.to_string(), singleton));
         }
     }
 }
