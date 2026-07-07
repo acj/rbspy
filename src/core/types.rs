@@ -67,12 +67,25 @@ pub struct StackScannerCache {
     // Resolved class paths, keyed by (method entry address, method definition address). Used on
     // ruby 3.3+, where every method frame's name is prefixed with the owning class's path.
     classpaths: HashMap<(usize, usize), (String, bool)>,
+    // Fully resolved frame details, keyed by (iseq address, method entry address, method
+    // definition address). Everything about a frame except its line number is stable for that
+    // triple, so on a cache hit only the line number has to be re-resolved.
+    frames: HashMap<(usize, usize, usize), CachedFrameInfo>,
+}
+
+/// Frame details that are stable for a given (iseq, method entry, method definition) triple,
+/// cached so that a frame only has to be fully resolved the first time it is seen.
+#[derive(Debug, Clone)]
+pub struct CachedFrameInfo {
+    pub name: String,
+    pub relative_path: String,
+    pub absolute_path: Option<String>,
+    pub body_ptr: usize,
 }
 
 impl StackScannerCache {
-    // Far more distinct C methods than any real process defines; bounds memory use if a target
-    // somehow generates method entries without limit.
-    const MAX_CFUNC_NAMES: usize = 100_000;
+    // Bounds memory in case a runaway process has a huge number of methods or iseqs
+    const MAX_ENTRIES_PER_CACHE: usize = 100_000;
 
     pub fn ec_pointer_slot(&self) -> Option<usize> {
         self.ec_pointer_slot
@@ -91,7 +104,7 @@ impl StackScannerCache {
     }
 
     pub fn store_cfunc_name(&mut self, key: (usize, usize, usize), name: &str) {
-        if self.cfunc_names.len() < Self::MAX_CFUNC_NAMES {
+        if self.cfunc_names.len() < Self::MAX_ENTRIES_PER_CACHE {
             self.cfunc_names.insert(key, name.to_string());
         }
     }
@@ -101,9 +114,19 @@ impl StackScannerCache {
     }
 
     pub fn store_classpath(&mut self, key: (usize, usize), classpath: &str, singleton: bool) {
-        if self.classpaths.len() < Self::MAX_CFUNC_NAMES {
+        if self.classpaths.len() < Self::MAX_ENTRIES_PER_CACHE {
             self.classpaths
                 .insert(key, (classpath.to_string(), singleton));
+        }
+    }
+
+    pub fn frame(&self, key: &(usize, usize, usize)) -> Option<CachedFrameInfo> {
+        self.frames.get(key).cloned()
+    }
+
+    pub fn store_frame(&mut self, key: (usize, usize, usize), info: CachedFrameInfo) {
+        if self.frames.len() < Self::MAX_ENTRIES_PER_CACHE {
+            self.frames.insert(key, info);
         }
     }
 }
