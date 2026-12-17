@@ -61,16 +61,31 @@ pub struct StackScannerCache {
     // changes as the target switches threads, so it must be re-read on every sample.
     ec_pointer_slot: Option<usize>,
     // Resolved C function names, keyed by (method entry address, method definition address,
-    // method id). Method ids are never reused within a process, so entries stay valid even if
-    // the method entry object is garbage collected.
+    // method id). Only names with a permanent class path are cached.
     cfunc_names: HashMap<(usize, usize, usize), String>,
     // Resolved class paths, keyed by (method entry address, method definition address). Used on
     // ruby 3.3+, where every method frame's name is prefixed with the owning class's path.
-    classpaths: HashMap<(usize, usize), (String, bool)>,
+    classpaths: HashMap<(usize, usize), ClassPath>,
     // Fully resolved frame details, keyed by (iseq address, method entry address, method
-    // definition address). Everything about a frame except its line number is stable for that
-    // triple, so on a cache hit only the line number has to be re-resolved.
+    // definition address). On a cache hit only the line number has to be re-resolved.
     frames: HashMap<(usize, usize, usize), CachedFrameInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassPath {
+    pub name: String,
+    pub singleton: bool,
+    pub permanent: bool,
+}
+
+impl ClassPath {
+    pub fn unqualified() -> Self {
+        Self {
+            name: String::new(),
+            singleton: false,
+            permanent: true,
+        }
+    }
 }
 
 /// Frame details that are stable for a given (iseq, method entry, method definition) triple,
@@ -109,14 +124,13 @@ impl StackScannerCache {
         }
     }
 
-    pub fn classpath(&self, key: &(usize, usize)) -> Option<(String, bool)> {
+    pub fn classpath(&self, key: &(usize, usize)) -> Option<ClassPath> {
         self.classpaths.get(key).cloned()
     }
 
-    pub fn store_classpath(&mut self, key: (usize, usize), classpath: &str, singleton: bool) {
-        if self.classpaths.len() < Self::MAX_ENTRIES_PER_CACHE {
-            self.classpaths
-                .insert(key, (classpath.to_string(), singleton));
+    pub fn store_classpath(&mut self, key: (usize, usize), classpath: &ClassPath) {
+        if classpath.permanent && self.classpaths.len() < Self::MAX_ENTRIES_PER_CACHE {
+            self.classpaths.insert(key, classpath.clone());
         }
     }
 
