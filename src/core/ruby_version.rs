@@ -1205,7 +1205,8 @@ macro_rules! get_classpath_unsupported(
             _cme: usize,
             _source: &T,
         ) -> Result<(String, bool)> where T: ProcessMemory {
-            return Err(format_err!("classpath resolution is not supported for this version of Ruby").into());
+            // On older Rubies the unqualified name is the complete result and can be cached.
+            Ok((String::new(), false))
         }
     )
 );
@@ -1934,8 +1935,6 @@ macro_rules! get_cfunc_name(
                 return Ok(name);
             }
 
-            let (class_path, singleton) = get_classpath(cme, source).unwrap_or(("".to_string(), false));
-
             #[allow(non_camel_case_types)]
             type rb_id_serial_t = u32;
 
@@ -1996,6 +1995,10 @@ macro_rules! get_cfunc_name(
             let rstring_remote_ptr = (array_ptr as usize) + offset * std::mem::size_of::<usize>();
             let rstring_ptr: usize = source.copy_struct(rstring_remote_ptr as usize).with_context(|| format!("couldn't copy RString pointer at {:#x}", rstring_remote_ptr as usize))?;
             let method_name = get_ruby_string(rstring_ptr as usize, source)?;
+            let Ok((class_path, singleton)) = get_classpath(cme, source) else {
+                // Keep the method name for this sample, but retry the class lookup next time.
+                return Ok(method_name);
+            };
             let qualified_name = qualified_method_name(&class_path, &method_name, singleton);
             cache.store_cfunc_name(cache_key, &qualified_name);
             Ok(qualified_name)
@@ -4657,30 +4660,61 @@ mod tests {
         );
     }
 
+    fn sample_complex_3_4_5(
+        source: &impl crate::core::process::ProcessMemory,
+        cache: &mut crate::core::types::StackScannerCache,
+    ) -> Vec<StackFrame> {
+        ruby_version::ruby_3_4_5::get_stack_trace(
+            0,
+            0x7f271feb5390,
+            Some(0x7f271fea3dc0),
+            source,
+            0,
+            false,
+            cache,
+        )
+        .unwrap()
+        .unwrap()
+        .trace
+    }
+
+    // Intercept reads for one sample, then reuse its cache with the original dump.
+    struct FilteredDump<'a, F>(&'a CoreDump, F);
+
+    impl<F> crate::core::process::ProcessMemory for FilteredDump<'_, F>
+    where
+        F: Fn(&mut [u8]) -> Result<(), remoteprocess::Error>,
+    {
+        fn read(&self, addr: usize, buf: &mut [u8]) -> Result<(), remoteprocess::Error> {
+            self.0.read(addr, buf)?;
+            (self.1)(buf)
+        }
+    }
+
+    #[test]
+    fn test_cfunc_cache_retries_failed_classpath() {
+        let source = coredump_complex_3_4_5();
+        let mut cache = Default::default();
+        let missing_class = FilteredDump(&source, |buf: &mut [u8]| {
+            if buf == b"Kernel" {
+                return Err(remoteprocess::Error::Other("unreadable class name".into()));
+            }
+            Ok(())
+        });
+        let first = sample_complex_3_4_5(&missing_class, &mut cache);
+        assert_eq!(first[0].name, "sleep [c function]");
+        let second = sample_complex_3_4_5(&source, &mut cache);
+        assert_eq!(second[0].name, "Kernel#sleep [c function]");
+    }
+
     // Same as test_get_ruby_stack_trace_cache_consistency_3_3_0, but against a trace with
     // singleton classes, modules, and anonymous classes in it.
     #[test]
     fn test_get_ruby_stack_trace_cache_consistency_complex_3_4_5() {
         let source = coredump_complex_3_4_5();
-        let vm_addr = 0x7f271feb5390;
-        let global_symbols_addr = Some(0x7f271fea3dc0);
-        let mut cache = crate::core::types::StackScannerCache::default();
-        let mut sample = || {
-            ruby_version::ruby_3_4_5::get_stack_trace::<CoreDump>(
-                0,
-                vm_addr,
-                global_symbols_addr,
-                &source,
-                0,
-                false,
-                &mut cache,
-            )
-            .unwrap()
-            .unwrap()
-            .trace
-        };
-        let first = sample();
-        let second = sample();
+        let mut cache = Default::default();
+        let first = sample_complex_3_4_5(&source, &mut cache);
+        let second = sample_complex_3_4_5(&source, &mut cache);
         assert_eq!(real_complex_trace_with_classes_3_4_5(), first);
         assert_eq!(first, second);
     }
