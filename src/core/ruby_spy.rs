@@ -56,6 +56,10 @@ impl RubySpy {
         on_cpu_only: bool,
     ) -> Result<Self, Error> {
         let mut retries = 0;
+        // The most recent error from an attempt made while the process was still running. If the
+        // process exits before we attach, this is more useful than the "no such process" error
+        // that later attempts produce.
+        let mut last_live_err: Option<Error> = None;
         loop {
             let err = match Self::new(pid, force_version.clone(), on_cpu_only) {
                 Ok(mut process) => {
@@ -68,15 +72,28 @@ impl RubySpy {
                 Err(err) => err,
             };
 
+            let alive = Process::new(pid).and_then(|p| p.exe()).is_ok();
+            if !alive {
+                if let Some(live_err) = last_live_err.take() {
+                    // We saw the process running earlier, so it has exited and retrying won't help
+                    return Err(
+                        live_err.context(format!("Process {pid} exited before rbspy could attach"))
+                    );
+                }
+            }
+
             // If we failed, retry a couple times before returning the last error
             retries += 1;
             if retries >= max_retries {
                 return Err(err);
             }
             info!(
-                "Failed to connect to process; will retry. Last error: {}",
+                "Failed to connect to process; will retry. Last error: {:#}",
                 err
             );
+            if alive {
+                last_live_err = Some(err);
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
