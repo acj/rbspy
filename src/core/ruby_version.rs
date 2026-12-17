@@ -878,15 +878,40 @@ macro_rules! get_thread_id_3_2_0(
     )
 );
 
+struct FramePaths {
+    relative: String,
+    absolute: Option<String>,
+    complete: bool,
+}
+
+impl FramePaths {
+    fn read(
+        relative: usize,
+        absolute: usize,
+        read_string: impl Fn(usize) -> anyhow::Result<String>,
+    ) -> anyhow::Result<Self> {
+        let relative = read_string(relative)?;
+        // Ruby uses nil for evals and internal code. Only a failed read needs a retry.
+        let absolute = match absolute {
+            0x04 | 0x02 => Ok(None), // Qnil with and without USE_FLONUM
+            addr => read_string(addr).map(Some),
+        };
+        Ok(Self {
+            relative,
+            complete: absolute.is_ok(),
+            absolute: absolute.unwrap_or(None),
+        })
+    }
+}
+
 macro_rules! get_ruby_string_array_2_5_0(
     () => (
-        // Returns (path, absolute_path)
-        fn get_ruby_string_array<T>(addr: usize, string_class: usize, source: &T) -> Result<(String, Option<String>)> where T: ProcessMemory {
+        fn get_ruby_string_array<T>(addr: usize, string_class: usize, source: &T) -> Result<super::FramePaths> where T: ProcessMemory {
             // todo: we're doing an extra copy here for no reason
             let rstring: RString = source.copy_struct(addr).context("couldn't copy RString")?;
             if rstring.basic.klass as usize == string_class {
                 let s = get_ruby_string(addr, source)?;
-                return Ok((s.clone(), Some(s)))
+                return Ok(super::FramePaths { relative: s.clone(), absolute: Some(s), complete: true });
             }
             // otherwise it's an RArray
             let rarray: RArray = source.copy_struct(addr).context("couldn't copy RArray")?;
@@ -895,22 +920,18 @@ macro_rules! get_ruby_string_array_2_5_0(
             // the reason I am not checking is that I don't know how to check yet
             let path_addr: usize = unsafe { rarray.as_.ary[0] as usize }; // 0 => relative path
             let abs_path_addr: usize = unsafe { rarray.as_.ary[1] as usize }; // 1 => absolute path
-            let rel_path = get_ruby_string(path_addr, source)?;
-            // The absolute path is nil for internal ruby functions, evals, and maybe others
-            let abs_path = get_ruby_string(abs_path_addr, source).ok();
-            Ok((rel_path, abs_path))
+            super::FramePaths::read(path_addr, abs_path_addr, |addr| get_ruby_string(addr, source))
         }
     )
 );
 
 macro_rules! get_ruby_string_array_3_2_0(
     () => (
-        // Returns (path, absolute_path)
-        fn get_ruby_string_array<T>(addr: usize, string_class: usize, source: &T) -> Result<(String, Option<String>)> where T: ProcessMemory {
+        fn get_ruby_string_array<T>(addr: usize, string_class: usize, source: &T) -> Result<super::FramePaths> where T: ProcessMemory {
             let rstring: RString = source.copy_struct(addr).context("couldn't copy RString")?;
             if rstring.basic.klass as usize == string_class {
                 let s = get_ruby_string(addr, source)?;
-                return Ok((s.clone(), Some(s)))
+                return Ok(super::FramePaths { relative: s.clone(), absolute: Some(s), complete: true });
             }
 
             // Due to VWA in ruby 3.2, we can't get the exact length of the RArray. So,
@@ -937,11 +958,7 @@ macro_rules! get_ruby_string_array_3_2_0(
             let path_addr: usize = unsafe { rarray.as_.ary[0] as usize }; // 0 => relative path
             let abs_path_addr: usize = unsafe { rarray.as_.ary[1] as usize }; // 1 => absolute path
 
-            let rel_path = get_ruby_string(path_addr, source)?;
-            // The absolute path is nil for internal ruby functions, evals, and maybe others
-            let abs_path = get_ruby_string(abs_path_addr, source).ok();
-
-            Ok((rel_path, abs_path))
+            super::FramePaths::read(path_addr, abs_path_addr, |addr| get_ruby_string(addr, source))
         }
     )
 );
@@ -1178,15 +1195,15 @@ macro_rules! get_stack_frame_2_5_0(
                 .context("couldn't copy rb_iseq_constant_body")?;
             let rstring: RString = source.copy_struct(body.location.label as usize)
                 .context("couldn't copy RString")?;
-            let (path, absolute_path) = get_ruby_string_array(
+            let paths = get_ruby_string_array(
                 body.location.pathobj as usize,
                 rstring.basic.klass as usize,
                 source
             ).context("couldn't get ruby string from iseq body")?;
             Ok(StackFrame{
                 name: get_ruby_string(body.location.label as usize, source)?,
-                relative_path: path,
-                absolute_path,
+                relative_path: paths.relative,
+                absolute_path: paths.absolute,
                 lineno: match get_lineno(&body, cfp, source) {
                     Ok(lineno) => Some(lineno),
                     Err(e) => {
@@ -1535,9 +1552,6 @@ macro_rules! get_stack_frame_3_3_0(
             let body: rb_iseq_constant_body =
                 source.copy_struct(iseq.body as usize)
                     .context("couldn't copy rb_iseq_constant_body")?;
-            let frame_flag: usize = unsafe {
-                source.copy_struct(cfp.ep.offset(0) as usize).with_context(|| format!("couldn't copy frame flag at {:#x}", cfp.ep.offset(0) as usize))?
-            };
             let rstring: RString = source.copy_struct(body.location.label as usize)
                 .context("couldn't copy RString")?;
 
@@ -1562,27 +1576,33 @@ macro_rules! get_stack_frame_3_3_0(
                 }
 
             }
-            let (path, absolute_path) = get_ruby_string_array(
+            let paths = get_ruby_string_array(
                 body.location.pathobj as usize,
                 rstring.basic.klass as usize,
                 source
-            ).context(format!("couldn't get ruby path string array from iseq body: {:X}", frame_flag)).unwrap_or(("FAILED".to_string(), Some("FAILED".to_string())));
+            ).unwrap_or_else(|_| super::FramePaths {
+                relative: "FAILED".to_string(),
+                absolute: Some("FAILED".to_string()),
+                complete: false,
+            });
 
             let label = get_ruby_string(body.location.label as usize, source)?;
             let base_label = get_ruby_string(body.location.base_label as usize, source)?;
             let full_label = profile_frame_full_label(&class_path, &label, &base_label, &method_name, singleton);
 
-            cache.store_frame(frame_key, crate::core::types::CachedFrameInfo{
-                name: full_label.clone(),
-                relative_path: path.clone(),
-                absolute_path: absolute_path.clone(),
-                body_ptr: iseq.body as usize,
-            });
+            if paths.complete {
+                cache.store_frame(frame_key, crate::core::types::CachedFrameInfo{
+                    name: full_label.clone(),
+                    relative_path: paths.relative.clone(),
+                    absolute_path: paths.absolute.clone(),
+                    body_ptr: iseq.body as usize,
+                });
+            }
 
             Ok(StackFrame{
                 name: full_label,
-                relative_path: path,
-                absolute_path,
+                relative_path: paths.relative,
+                absolute_path: paths.absolute,
                 lineno: match get_lineno(&body, cfp, source) {
                     Ok(lineno) => Some(lineno),
                     Err(e) => {
@@ -4705,6 +4725,39 @@ mod tests {
         assert_eq!(first[0].name, "sleep [c function]");
         let second = sample_complex_3_4_5(&source, &mut cache);
         assert_eq!(second[0].name, "Kernel#sleep [c function]");
+    }
+
+    #[rstest]
+    #[case::relative(false)]
+    #[case::absolute(true)]
+    fn test_frame_cache_retries_failed_path(#[case] absolute: bool) {
+        let source = coredump_complex_3_4_5();
+        let mut cache = Default::default();
+        let expected = real_complex_trace_with_classes_3_4_5();
+        let i = expected
+            .iter()
+            .position(|f| f.name == "InstanceMethod#work")
+            .unwrap();
+        let missing = if absolute {
+            expected[i].absolute_path.as_ref().unwrap()
+        } else {
+            &expected[i].relative_path
+        };
+        let missing_path = FilteredDump(&source, |buf: &mut [u8]| {
+            if buf == missing.as_bytes() {
+                return Err(remoteprocess::Error::Other("unreadable path".into()));
+            }
+            Ok(())
+        });
+        let first = sample_complex_3_4_5(&missing_path, &mut cache);
+        if absolute {
+            assert_eq!(first[i].relative_path, expected[i].relative_path);
+            assert_eq!(first[i].absolute_path, None);
+        } else {
+            assert_eq!(first[i].relative_path, "FAILED");
+        }
+        let second = sample_complex_3_4_5(&source, &mut cache);
+        assert_eq!(second[i], expected[i]);
     }
 
     // Same as test_get_ruby_stack_trace_cache_consistency_3_3_0, but against a trace with
