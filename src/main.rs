@@ -53,6 +53,8 @@ enum SubCmd {
         input: PathBuf,
         output: PathBuf,
     },
+    /// Explore a recording as a flamegraph in the terminal.
+    View { input: PathBuf },
     Inspect {
         target: Target,
         force_version: Option<String>,
@@ -235,6 +237,12 @@ fn do_main() -> Result<(), Error> {
                 report(format, &mut input, &mut std::fs::File::create(output)?)
             }
         }
+        SubCmd::View { input } => {
+            let title = input.display().to_string();
+            let mut input =
+                std::fs::File::open(&input).with_context(|| format!("Failed to open {}", title))?;
+            rbspy::view(&mut input, &title)
+        }
         SubCmd::Inspect {
             target,
             force_version,
@@ -399,6 +407,15 @@ fn arg_parser() -> clap::Command {
                 )
         )
         .subcommand(
+            clap::Command::new("view")
+                .about("Explore raw data recorded by `rbspy record --raw-file` as an interactive flamegraph in the terminal")
+                .arg(
+                    arg!(-i --input <FILE> "Input raw data to use")
+                        .required(true)
+                        .value_parser(clap::value_parser!(PathBuf))
+                )
+        )
+        .subcommand(
             clap::Command::new("inspect")
                 .about("Inspect a Ruby process, finding key memory addresses that are needed for profiling")
                 .hide(true)
@@ -516,6 +533,11 @@ impl Args {
                     output: output.unwrap(),
                 }
             }
+            Some(("view", submatches)) => SubCmd::View {
+                input: ArgMatches::get_one::<PathBuf>(submatches, "input")
+                    .cloned()
+                    .unwrap(),
+            },
             Some(("inspect", submatches)) => {
                 let force_version =
                     ArgMatches::get_one::<String>(submatches, "force-version").cloned();
@@ -898,6 +920,19 @@ mod tests {
                     format: OutputFormat::flamegraph,
                     input: PathBuf::from("xyz.raw.gz"),
                     output: PathBuf::from("xyz"),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn test_view_arg_parsing() {
+        let args = Args::from(make_args("rbspy view --input xyz.raw.gz")).unwrap();
+        assert_eq!(
+            args,
+            Args {
+                cmd: SubCmd::View {
+                    input: PathBuf::from("xyz.raw.gz"),
                 },
             }
         );

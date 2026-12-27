@@ -2,6 +2,7 @@ extern crate anyhow;
 #[cfg(test)]
 extern crate byteorder;
 extern crate clap;
+extern crate crossterm;
 extern crate ctrlc;
 extern crate env_logger;
 extern crate inferno;
@@ -24,6 +25,7 @@ extern crate serde;
 extern crate serde_derive;
 extern crate serde_json;
 extern crate terminal_size;
+extern crate unicode_width;
 #[cfg(windows)]
 extern crate winapi;
 
@@ -55,6 +57,13 @@ pub fn report(
     }
     outputter.complete(output)?;
     Ok(())
+}
+
+/// Explore raw data that was previously recorded by rbspy as an interactive flamegraph in the
+/// terminal. Returns when the user quits. `title` is shown at the top of the screen.
+pub fn view(input: &mut dyn std::io::Read, title: &str) -> Result<()> {
+    let traces = storage::from_reader(input)?.traces;
+    ui::viewer::run(&traces, title)
 }
 
 pub fn inspect(pid: Pid, force_version: Option<String>) -> Result<()> {

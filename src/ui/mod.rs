@@ -4,3 +4,4 @@ pub mod output;
 pub mod pprof;
 pub mod speedscope;
 pub mod summary;
+pub(crate) mod viewer;
