@@ -62,8 +62,11 @@ pub fn report(
 /// Explore raw data that was previously recorded by rbspy as an interactive flamegraph in the
 /// terminal. Returns when the user quits. `title` is shown at the top of the screen.
 pub fn view(input: &mut dyn std::io::Read, title: &str) -> Result<()> {
-    let traces = storage::from_reader(input)?.traces;
-    ui::viewer::run(&traces, title)
+    let mut tree = ui::viewer::TreeBuilder::default();
+    for trace in storage::from_reader(input)?.traces {
+        tree.record(&trace.trace);
+    }
+    ui::viewer::run(tree, title)
 }
 
 pub fn inspect(pid: Pid, force_version: Option<String>) -> Result<()> {

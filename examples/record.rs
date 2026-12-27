@@ -24,6 +24,7 @@ fn main() {
         lock_process: true,
         force_version: None,
         on_cpu_only: false,
+        view: false,
     };
     let recorder = Recorder::new(config);
     match recorder.record() {

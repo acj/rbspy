@@ -1,13 +1,15 @@
-//! Interactive flamegraph viewer for the terminal, used by `rbspy view`.
+//! Interactive flamegraph viewer for the terminal, used by `rbspy view` and
+//! `rbspy record --view`.
 //!
-//! The root is drawn at the top and callees below it, like the SVG flamegraph. `Tree` holds the
-//! merged stack traces, `Viewer` holds the UI state and turns it into styled lines, and `run`
+//! The root is drawn at the top and callees below it, like the SVG flamegraph. `TreeBuilder` merges
+//! stack traces into a `Tree`, `Viewer` holds the UI state and turns it into styled lines, and `run`
 //! connects a `Viewer` to a real terminal.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::{self, IsTerminal, Write};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,7 +21,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::core::types::StackTrace;
+use crate::core::types::StackFrame;
 
 const HELP: &str = "arrows/hjkl select  enter/+ zoom in  -/backspace zoom out  0 reset  q quit";
 const HEADER_LINES: usize = 1;
@@ -61,14 +63,21 @@ impl Node {
     }
 }
 
-/// Frames in an arena. Parents always come before their children.
-struct Tree {
+/// Merges stack traces as they arrive, so that a long recording only takes up as much memory as
+/// the number of distinct stacks.
+pub(crate) struct TreeBuilder {
     nodes: Vec<Node>,
+    /// An id for each distinct frame that we've seen
+    frames: HashMap<StackFrame, usize>,
+    /// Frames that are displayed the same way share an id
+    labels: HashMap<String, usize>,
+    /// Finds a node from its parent and its frame id
+    children: HashMap<(NodeId, usize), NodeId>,
 }
 
-impl Tree {
-    fn new(traces: &[StackTrace]) -> Tree {
-        let mut nodes = vec![Node {
+impl Default for TreeBuilder {
+    fn default() -> Self {
+        let root = Node {
             name: "all".to_string(),
             location: String::new(),
             parent: ROOT,
@@ -77,39 +86,66 @@ impl Tree {
             start: 0,
             total: 0,
             self_: 0,
-        }];
-        let mut ids: HashMap<(NodeId, &str, &str, Option<usize>), NodeId> = HashMap::new();
+        };
+        TreeBuilder {
+            nodes: vec![root],
+            frames: HashMap::new(),
+            labels: HashMap::new(),
+            children: HashMap::new(),
+        }
+    }
+}
 
-        for trace in traces.iter().filter(|t| !t.trace.is_empty()) {
-            let mut current = ROOT;
-            nodes[ROOT].total += 1;
-            for frame in trace.iter().rev() {
-                let key = (current, frame.name.as_str(), frame.path(), frame.lineno);
-                let id = *ids.entry(key).or_insert_with(|| {
-                    let id = nodes.len();
-                    let location = match frame.lineno {
-                        Some(lineno) => format!("{}:{}", frame.path(), lineno),
-                        None => frame.path().to_string(),
-                    };
-                    nodes.push(Node {
-                        name: printable(&frame.name),
-                        location: printable(&location),
-                        parent: current,
-                        children: vec![],
-                        depth: nodes[current].depth + 1,
-                        start: 0,
-                        total: 0,
-                        self_: 0,
-                    });
-                    nodes[current].children.push(id);
-                    id
-                });
-                nodes[id].total += 1;
-                current = id;
+impl TreeBuilder {
+    pub(crate) fn record(&mut self, stack: &[StackFrame]) {
+        if stack.is_empty() {
+            return;
+        }
+        let mut current = ROOT;
+        self.nodes[ROOT].total += 1;
+        for frame in stack.iter().rev() {
+            current = self.child(current, frame);
+            self.nodes[current].total += 1;
+        }
+        self.nodes[current].self_ += 1;
+    }
+
+    fn child(&mut self, parent: NodeId, frame: &StackFrame) -> NodeId {
+        let frame_id = match self.frames.get(frame) {
+            Some(&id) => id,
+            None => {
+                let next_id = self.labels.len();
+                let id = *self.labels.entry(frame.to_string()).or_insert(next_id);
+                self.frames.insert(frame.clone(), id);
+                id
             }
-            nodes[current].self_ += 1;
+        };
+        if let Some(&node) = self.children.get(&(parent, frame_id)) {
+            return node;
         }
 
+        let node = self.nodes.len();
+        let location = match frame.lineno {
+            Some(lineno) => format!("{}:{}", frame.path(), lineno),
+            None => frame.path().to_string(),
+        };
+        self.nodes.push(Node {
+            name: printable(&frame.name),
+            location: printable(&location),
+            parent,
+            children: vec![],
+            depth: self.nodes[parent].depth + 1,
+            start: 0,
+            total: 0,
+            self_: 0,
+        });
+        self.nodes[parent].children.push(node);
+        self.children.insert((parent, frame_id), node);
+        node
+    }
+
+    fn build(self) -> Tree {
+        let mut nodes = self.nodes;
         // Lay out siblings alphabetically, so the same profile always looks the same
         for id in 0..nodes.len() {
             let mut children = std::mem::take(&mut nodes[id].children);
@@ -124,10 +160,16 @@ impl Tree {
             }
             nodes[id].children = children;
         }
-
         Tree { nodes }
     }
+}
 
+/// Frames in an arena. Parents always come before their children.
+struct Tree {
+    nodes: Vec<Node>,
+}
+
+impl Tree {
     fn is_ancestor(&self, ancestor: NodeId, mut node: NodeId) -> bool {
         while self.nodes[node].depth > self.nodes[ancestor].depth {
             node = self.nodes[node].parent;
@@ -572,9 +614,9 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Show `traces` in the terminal until the user quits
-pub(crate) fn run(traces: &[StackTrace], title: &str) -> Result<()> {
-    let tree = Tree::new(traces);
+/// Show the recorded traces in the terminal until the user quits
+pub(crate) fn run(builder: TreeBuilder, title: &str) -> Result<()> {
+    let tree = builder.build();
     if tree.nodes[ROOT].total == 0 {
         bail!("There are no stack traces in {}", title);
     }
@@ -585,6 +627,11 @@ pub(crate) fn run(traces: &[StackTrace], title: &str) -> Result<()> {
     let (width, height) = terminal::size()?;
     let mut viewer = Viewer::new(tree, title, width.into(), height.into());
     let _guard = TerminalGuard::new()?;
+    // Ignore anything that was typed before there was a viewer to see, like a `q` that was meant
+    // for the program being recorded
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
     let mut out = io::BufWriter::new(io::stdout());
     loop {
         paint(&mut out, &viewer.render())?;
@@ -604,7 +651,15 @@ pub(crate) fn run(traces: &[StackTrace], title: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::StackFrame;
+    use crate::core::types::StackTrace;
+
+    fn tree(traces: &[StackTrace]) -> Tree {
+        let mut builder = TreeBuilder::default();
+        for trace in traces {
+            builder.record(&trace.trace);
+        }
+        builder.build()
+    }
 
     /// Build traces from lines like `main;work;sleep 3`, outermost frame first
     fn traces(stacks: &[(&str, usize)]) -> Vec<StackTrace> {
@@ -626,7 +681,7 @@ mod tests {
     }
 
     fn viewer(stacks: &[(&str, usize)], width: usize, height: usize) -> Viewer {
-        Viewer::new(Tree::new(&traces(stacks)), "test", width, height)
+        Viewer::new(tree(&traces(stacks)), "test", width, height)
     }
 
     fn example() -> Viewer {
@@ -705,9 +760,19 @@ mod tests {
     #[test]
     fn test_tree_keeps_recursive_calls_and_line_numbers_apart() {
         let mut traces = traces(&[("f;f;f", 1), ("f;f", 1)]);
-        assert_eq!(Tree::new(&traces).nodes.len(), 4);
+        assert_eq!(tree(&traces).nodes.len(), 4);
         traces[1].trace[0].lineno = Some(2);
-        assert_eq!(Tree::new(&traces).nodes.len(), 5);
+        assert_eq!(tree(&traces).nodes.len(), 5);
+    }
+
+    #[test]
+    fn test_tree_merges_frames_that_look_the_same() {
+        let mut traces = traces(&[("f", 2)]);
+        for (trace, relative_path) in traces.iter_mut().zip(["f.rb", "./f.rb"]) {
+            trace.trace[0].relative_path = relative_path.to_string();
+            trace.trace[0].absolute_path = Some("/f.rb".to_string());
+        }
+        assert_eq!(tree(&traces).nodes.len(), 2);
     }
 
     #[test]

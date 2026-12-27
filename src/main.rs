@@ -40,6 +40,7 @@ enum SubCmd {
         lock_process: bool,
         force_version: Option<String>,
         on_cpu_only: bool,
+        view: bool,
     },
     /// Capture and print a stacktrace snapshot of process `pid`.
     Snapshot {
@@ -133,7 +134,22 @@ fn do_main() -> Result<(), Error> {
             lock_process,
             force_version,
             on_cpu_only,
+            view,
         } => {
+            if view && !std::io::stdout().is_terminal() {
+                // Find out now rather than at the end of a long recording
+                return Err(format_err!("The --view option needs a terminal"));
+            }
+
+            let title = match &target {
+                Target::Pid { pid } => format!("pid {}", pid),
+                Target::Subprocess { prog, args } => {
+                    let mut command = vec![prog.as_str()];
+                    command.extend(args.iter().map(String::as_str));
+                    command.join(" ")
+                }
+            };
+
             let (pid, mut child) = match target {
                 Target::Pid { pid } => (pid, None),
                 Target::Subprocess { prog, args } => {
@@ -155,6 +171,7 @@ fn do_main() -> Result<(), Error> {
                 lock_process,
                 force_version,
                 on_cpu_only,
+                view,
             };
 
             let recorder = Arc::<recorder::Recorder>::new(recorder::Recorder::new(config));
@@ -223,7 +240,11 @@ fn do_main() -> Result<(), Error> {
                 eprintln!("Wrote formatted output to {}", out_path.display());
             }
 
-            recording_result
+            recording_result?;
+            if view {
+                recorder.view(&title)?;
+            }
+            Ok(())
         }
         SubCmd::Report {
             format,
@@ -382,6 +403,12 @@ fn arg_parser() -> clap::Command {
                         .long("on-cpu")
                         .required(false),
                 )
+                .arg(
+                    arg!(--view "Explore the recording as an interactive flamegraph in the terminal when it ends. \
+                                 The formatted output is still written")
+                        .action(clap::ArgAction::SetTrue)
+                        .required(false),
+                )
                 .arg(arg!(<cmd> ... "command to run").required(false)),
         )
         .subcommand(
@@ -488,6 +515,7 @@ impl Args {
                 let with_subprocesses = *submatches.get_one::<bool>("subprocesses").unwrap();
                 let nonblocking = *submatches.get_one::<bool>("nonblocking").unwrap();
                 let on_cpu_only = *submatches.get_one::<bool>("on-cpu").unwrap();
+                let view = *submatches.get_one::<bool>("view").unwrap();
 
                 let sample_rate = *ArgMatches::get_one::<u32>(submatches, "rate").unwrap();
                 let flame_min_width =
@@ -521,6 +549,7 @@ impl Args {
                     lock_process: !nonblocking,
                     force_version,
                     on_cpu_only,
+                    view,
                 }
             }
             Some(("report", submatches)) => {
@@ -715,6 +744,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: true,
+                    view: false,
                 },
             }
         );
@@ -740,6 +770,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -765,6 +796,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -789,6 +821,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -814,6 +847,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -839,6 +873,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -864,6 +899,7 @@ mod tests {
                     lock_process: true,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -889,6 +925,7 @@ mod tests {
                     lock_process: false,
                     force_version: None,
                     on_cpu_only: false,
+                    view: false,
                 },
             }
         );
@@ -923,6 +960,24 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn test_record_view_arg_parsing() {
+        let args = make_args("rbspy record --file foo.txt --view ruby app.rb");
+        match Args::from(args).unwrap().cmd {
+            SubCmd::Record { view, target, .. } => {
+                assert!(view);
+                assert_eq!(
+                    target,
+                    Target::Subprocess {
+                        prog: "ruby".to_string(),
+                        args: vec!["app.rb".to_string()],
+                    }
+                );
+            }
+            cmd => panic!("unexpected command: {:?}", cmd),
+        }
     }
 
     #[test]

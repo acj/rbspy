@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::storage::Store;
-use crate::ui::summary;
+use crate::ui::{summary, viewer};
 
 /// A configuration bundle for the recorder
 pub struct Config {
@@ -44,6 +44,8 @@ pub struct Config {
     /// Includes stack traces only when the program is using the CPU. Default: `false` (always
     /// includes stack traces, even when the program is waiting).
     pub on_cpu_only: bool,
+    /// Keeps the data that's needed to call `Recorder::view` after recording. Default: `false`.
+    pub view: bool,
 }
 
 pub struct Recorder {
@@ -54,6 +56,7 @@ pub struct Recorder {
     sample_rate: u32,
     sampler: crate::sampler::Sampler,
     summary: Arc<Mutex<summary::Stats>>,
+    viewer_tree: Option<Mutex<viewer::TreeBuilder>>,
 }
 
 impl Recorder {
@@ -76,6 +79,7 @@ impl Recorder {
             sample_rate: config.sample_rate,
             sampler,
             summary: Arc::new(Mutex::new(summary::Stats::new())),
+            viewer_tree: config.view.then(Default::default),
         }
     }
 
@@ -107,6 +111,9 @@ impl Recorder {
             }
             if let Some(raw_store) = &mut raw_store {
                 raw_store.write(&trace)?;
+            }
+            if let Some(tree) = &self.viewer_tree {
+                tree.lock().unwrap().record(&trace.trace);
             }
 
             let mut summary = self.summary.lock().unwrap();
@@ -150,6 +157,20 @@ impl Recorder {
     /// Stops the recorder
     pub fn stop(&self) {
         self.sampler.stop();
+    }
+
+    /// Shows the recorded traces as an interactive flamegraph in the terminal, and returns when the
+    /// user quits. `title` is shown at the top of the screen.
+    ///
+    /// Call this after `record` has returned. It needs `Config::view` to be enabled, and it uses up
+    /// the traces, so it can only be called once per recording.
+    pub fn view(&self, title: &str) -> Result<(), Error> {
+        let tree = self
+            .viewer_tree
+            .as_ref()
+            .context("The recorder wasn't configured to keep data for the viewer")?;
+        let tree = std::mem::take(&mut *tree.lock().unwrap());
+        viewer::run(tree, title)
     }
 
     /// Writes a summary of collected traces
