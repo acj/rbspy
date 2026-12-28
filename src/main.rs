@@ -10,7 +10,7 @@ use std::fs::DirBuilder;
 use std::io::IsTerminal;
 #[cfg(unix)]
 use std::os::unix::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -141,15 +141,6 @@ fn do_main() -> Result<(), Error> {
                 return Err(format_err!("The --view option needs a terminal"));
             }
 
-            let title = match &target {
-                Target::Pid { pid } => format!("pid {}", pid),
-                Target::Subprocess { prog, args } => {
-                    let mut command = vec![prog.as_str()];
-                    command.extend(args.iter().map(String::as_str));
-                    command.join(" ")
-                }
-            };
-
             let (pid, mut child) = match target {
                 Target::Pid { pid } => (pid, None),
                 Target::Subprocess { prog, args } => {
@@ -171,7 +162,6 @@ fn do_main() -> Result<(), Error> {
                 lock_process,
                 force_version,
                 on_cpu_only,
-                view,
             };
 
             let recorder = Arc::<recorder::Recorder>::new(recorder::Recorder::new(config));
@@ -241,10 +231,20 @@ fn do_main() -> Result<(), Error> {
             }
 
             recording_result?;
-            if view {
-                recorder.view(&title)?;
+            match raw_path {
+                Some(raw_path) if view => {
+                    view_raw_file(&raw_path)?;
+                    let rbspy = env::args().next().unwrap_or_else(|| "rbspy".to_string());
+                    eprintln!("To view this recording again, run:");
+                    eprintln!(
+                        "  {} view --input {}",
+                        shell_quote(&rbspy),
+                        shell_quote(&raw_path.display().to_string())
+                    );
+                    Ok(())
+                }
+                _ => Ok(()),
             }
-            Ok(())
         }
         SubCmd::Report {
             format,
@@ -258,12 +258,7 @@ fn do_main() -> Result<(), Error> {
                 report(format, &mut input, &mut std::fs::File::create(output)?)
             }
         }
-        SubCmd::View { input } => {
-            let title = input.display().to_string();
-            let mut input =
-                std::fs::File::open(&input).with_context(|| format!("Failed to open {}", title))?;
-            rbspy::view(&mut input, &title)
-        }
+        SubCmd::View { input } => view_raw_file(&input),
         SubCmd::Inspect {
             target,
             force_version,
@@ -278,6 +273,30 @@ fn do_main() -> Result<(), Error> {
             };
             rbspy::inspect(pid, force_version)
         }
+    }
+}
+
+fn view_raw_file(path: &Path) -> Result<(), Error> {
+    let title = path.display().to_string();
+    let mut input =
+        std::fs::File::open(path).with_context(|| format!("Failed to open {}", title))?;
+    rbspy::view(&mut input, &title)
+}
+
+/// Quote `s`, if it needs it, so that it can be pasted into a shell as a single argument
+fn shell_quote(s: &str) -> String {
+    let is_safe = |c: char| c.is_alphanumeric() || "/._-+:,@%=".contains(c);
+    if cfg!(windows) {
+        // Double quotes can't be part of a Windows path
+        if s.chars().all(|c| is_safe(c) || c == '\\') {
+            s.to_string()
+        } else {
+            format!("\"{}\"", s)
+        }
+    } else if !s.is_empty() && s.chars().all(is_safe) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -329,7 +348,7 @@ fn arg_parser() -> clap::Command {
                 )
                 .arg(
                     clap::Arg::new("raw-file")
-                        .help("File to write raw data to (will be gzipped). Raw data can be converted to other formats later with `rbspy report`. Not written unless this option is given")
+                        .help("File to write raw data to (will be gzipped). Raw data can be converted to other formats later with `rbspy report`. Not written unless this option or --view is given")
                         .long("raw-file")
                         .required(false),
                 )
@@ -405,7 +424,7 @@ fn arg_parser() -> clap::Command {
                 )
                 .arg(
                     arg!(--view "Explore the recording as an interactive flamegraph in the terminal when it ends. \
-                                 The formatted output is still written")
+                                 This also saves the raw data, which can be opened again with `rbspy view`")
                         .action(clap::ArgAction::SetTrue)
                         .required(false),
                 )
@@ -502,7 +521,12 @@ impl Args {
                         .unwrap()
                         .clone();
 
-                let raw_path = submatches.get_one::<String>("raw-file").map(PathBuf::from);
+                let view = *submatches.get_one::<bool>("view").unwrap();
+                let raw_path = match submatches.get_one::<String>("raw-file") {
+                    Some(filename) => Some(PathBuf::from(filename)),
+                    None if view => Some(output_filename(None, "raw.gz")?),
+                    None => None,
+                };
                 let out_path = output_filename(
                     submatches.get_one::<String>("file").map(|x| x.as_str()),
                     &format.extension(),
@@ -515,7 +539,6 @@ impl Args {
                 let with_subprocesses = *submatches.get_one::<bool>("subprocesses").unwrap();
                 let nonblocking = *submatches.get_one::<bool>("nonblocking").unwrap();
                 let on_cpu_only = *submatches.get_one::<bool>("on-cpu").unwrap();
-                let view = *submatches.get_one::<bool>("view").unwrap();
 
                 let sample_rate = *ArgMatches::get_one::<u32>(submatches, "rate").unwrap();
                 let flame_min_width =
@@ -964,20 +987,36 @@ mod tests {
 
     #[test]
     fn test_record_view_arg_parsing() {
-        let args = make_args("rbspy record --file foo.txt --view ruby app.rb");
-        match Args::from(args).unwrap().cmd {
-            SubCmd::Record { view, target, .. } => {
-                assert!(view);
-                assert_eq!(
-                    target,
-                    Target::Subprocess {
-                        prog: "ruby".to_string(),
-                        args: vec!["app.rb".to_string()],
-                    }
-                );
-            }
+        // Workaround to avoid modifying read-only directories, e.g. on Nix
+        let d = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", d.path());
+
+        let parse = |args| match Args::from(make_args(args)).unwrap().cmd {
+            SubCmd::Record { view, raw_path, .. } => (view, raw_path),
             cmd => panic!("unexpected command: {:?}", cmd),
-        }
+        };
+
+        let (view, raw_path) = parse("rbspy record --view --file foo.txt ruby app.rb");
+        assert!(view);
+        let raw_path = raw_path.expect("the viewer needs a raw file");
+        assert!(raw_path.display().to_string().ends_with(".raw.gz"));
+
+        assert_eq!(
+            parse("rbspy record --view --file foo.txt --raw-file raw.gz ruby app.rb"),
+            (true, Some("raw.gz".into()))
+        );
+        assert_eq!(
+            parse("rbspy record --file foo.txt ruby app.rb"),
+            (false, None)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_shell_quote() {
+        assert_eq!(shell_quote("/tmp/a-b_1.raw.gz"), "/tmp/a-b_1.raw.gz");
+        assert_eq!(shell_quote("my file"), "'my file'");
+        assert_eq!(shell_quote("it's $HOME"), r"'it'\''s $HOME'");
     }
 
     #[test]

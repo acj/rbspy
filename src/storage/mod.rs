@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::core::types::Header;
+use crate::core::types::StackFrame;
 use crate::core::types::StackTrace;
 
 use self::flate2::Compression;
@@ -141,5 +142,75 @@ pub(crate) fn from_reader<R: Read>(r: R) -> Result<v2::Data, Error> {
             Ok(intermediate)
         }
         v => Err(StorageError::UnknownVersion(v).into()),
+    }
+}
+
+/// Calls `f` with each trace in turn. Unlike `from_reader`, this doesn't hold all of the traces in
+/// memory, which matters for long recordings.
+pub(crate) fn for_each_trace<R: Read>(r: R, mut f: impl FnMut(StackTrace)) -> Result<(), Error> {
+    let mut reader = flate2::read::GzDecoder::new(r);
+    let version = read_version(&mut reader)?;
+    let mut lines = io::BufReader::new(reader).lines();
+    if version >= Version(2) {
+        // Skip the header
+        lines.next().transpose()?;
+    }
+    for line in lines {
+        let line = line?;
+        f(if version == Version(0) {
+            serde_json::from_str::<Vec<StackFrame>>(&line)?.into()
+        } else {
+            serde_json::from_str(&line)?
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace(name: &str) -> StackTrace {
+        let frame = StackFrame {
+            name: name.to_string(),
+            relative_path: "a.rb".to_string(),
+            absolute_path: None,
+            lineno: Some(1),
+        };
+        vec![frame].into()
+    }
+
+    fn assert_reads_both_ways(raw: &[u8], expected: &[StackTrace]) {
+        assert_eq!(from_reader(raw).unwrap().traces, expected);
+        let mut traces = vec![];
+        for_each_trace(raw, |trace| traces.push(trace)).unwrap();
+        assert_eq!(traces, expected);
+    }
+
+    #[test]
+    fn test_read_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.gz");
+        let traces = [trace("a"), trace("b"), trace("a")];
+        let mut store = Store::new(&path, 99).unwrap();
+        for trace in &traces {
+            store.write(trace).unwrap();
+        }
+        store.complete();
+        assert_reads_both_ways(&std::fs::read(&path).unwrap(), &traces);
+    }
+
+    #[test]
+    fn test_read_old_versions() {
+        let traces = [trace("a"), trace("b")];
+        let v0 = traces.iter().map(|t| serde_json::to_string(&t.trace));
+        let v1 = traces.iter().map(serde_json::to_string);
+        let v0 = v0.collect::<Result<Vec<_>, _>>().unwrap();
+        let v1 = v1.collect::<Result<Vec<_>, _>>().unwrap();
+        for (magic, lines) in [("rbspy00", v0), ("rbspy01", v1)] {
+            let mut encoder = flate2::write::GzEncoder::new(vec![], Compression::default());
+            writeln!(encoder, "{}\n{}", magic, lines.join("\n")).unwrap();
+            assert_reads_both_ways(&encoder.finish().unwrap(), &traces);
+        }
     }
 }

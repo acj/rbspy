@@ -63,9 +63,7 @@ pub fn report(
 /// terminal. Returns when the user quits. `title` is shown at the top of the screen.
 pub fn view(input: &mut dyn std::io::Read, title: &str) -> Result<()> {
     let mut tree = ui::viewer::TreeBuilder::default();
-    for trace in storage::from_reader(input)?.traces {
-        tree.record(&trace.trace);
-    }
+    storage::for_each_trace(input, |trace| tree.record(&trace.trace))?;
     ui::viewer::run(tree, title)
 }
 
