@@ -23,7 +23,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::core::types::StackFrame;
 
-const HELP: &str = "arrows/hjkl select  enter/+ zoom in  -/backspace zoom out  0 reset  q quit";
+const HELP: &str = "arrows/hjkl select  enter/+ zoom in  -/esc/backspace zoom out  0 reset  q quit";
 const HEADER_LINES: usize = 1;
 const FOOTER_LINES: usize = 4;
 /// How many callers to keep on screen above the frame that we're zoomed in on.
@@ -269,7 +269,7 @@ impl Viewer {
             KeyCode::Left | KeyCode::Char('h') => self.select_left(),
             KeyCode::Right | KeyCode::Char('l') => self.select_right(),
             KeyCode::Enter | KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_in(),
-            KeyCode::Backspace | KeyCode::Char('-') => self.zoom_out(),
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('-') => self.zoom_out(),
             KeyCode::Char('0') => self.reset_zoom(),
             _ => {}
         }
@@ -825,6 +825,20 @@ mod tests {
 
         press(&mut v, "+0");
         assert_eq!(zoomed(&v), "all");
+    }
+
+    #[test]
+    fn test_zoom_out_keys() {
+        for code in [KeyCode::Esc, KeyCode::Backspace, KeyCode::Char('-')] {
+            let mut v = example();
+            press(&mut v, "jj+");
+            assert_eq!(zoomed(&v), "a");
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(v.handle_key(key), Action::Continue);
+            assert_eq!(zoomed(&v), "all");
+            // There's nothing left to zoom out of, but the viewer stays open
+            assert_eq!(v.handle_key(key), Action::Continue);
+        }
     }
 
     #[test]
